@@ -1,11 +1,11 @@
 .TH CONTAINER-EXPLORER 1 "" "container-explorer" "User Commands"
 .SH NAME
-container-explorer \- offline forensic explorer for container runtimes
+container\-explorer \- offline forensic explorer for container runtimes
 .SH SYNOPSIS
-.B container-explorer
+.B container\-explorer
 [\fIGLOBAL OPTIONS\fR] \fICOMMAND\fR [\fICOMMAND OPTIONS\fR] [\fIARGUMENTS\fR...]
 .SH DESCRIPTION
-.B container-explorer
+.B container\-explorer
 explores, analyzes, and performs digital forensics on containerd, Docker, and
 Podman storage directories offline without running container daemons.
 .SH GLOBAL OPTIONS
@@ -30,7 +30,7 @@ Cached layer folder within the snapshot root (default: \fBlayers\fR).
 .TP
 .BR \-s ", " \-\-support\-container\-data " " \fIFILE\fR
 YAML file listing Kubernetes support container rules (for example,
-\fI/etc/container-explorer/supportcontainer.yaml\fR).
+\fI/etc/container\-explorer/supportcontainer.yaml\fR).
 .TP
 .BR \-\-output " " \fIFORMAT\fR
 Output format: \fBtable\fR (default) or \fBjson\fR.
@@ -64,16 +64,16 @@ Export a container filesystem as a raw ext4 image (\fB.raw\fR) or gzipped tar
 archive (\fB.tar.gz\fR).
 .SH FILES
 .TP
-.I /etc/container-explorer/supportcontainer.yaml
+.I /etc/container\-explorer/supportcontainer.yaml
 Packaged Kubernetes support container criteria file.
 .SH EXAMPLES
 .PP
 .RS
-sudo container-explorer \-\-image-root /mnt/disk1 list containers
+sudo container\-explorer \-\-image\-root /mnt/disk1 list containers
 .br
-sudo container-explorer \-\-image-root /mnt/disk1 \-\-output json drift <id>
+sudo container\-explorer \-\-image\-root /mnt/disk1 \-\-output json drift <id>
 .br
-sudo container-explorer \-\-image-root /mnt/disk1 export \-a <id> /tmp/exports/
+sudo container\-explorer \-\-image\-root /mnt/disk1 export \-a <id> /tmp/exports/
 .RE
 .SH SEE ALSO
-Upstream documentation at https://github.com/google/container-explorer.
+Upstream documentation at https://github.com/google/container\-explorer.

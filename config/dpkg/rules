@@ -13,20 +13,28 @@ export CGO_CFLAGS   := $(shell dpkg-buildflags --get CFLAGS)
 export CGO_CPPFLAGS := $(shell dpkg-buildflags --get CPPFLAGS)
 export CGO_LDFLAGS  := $(shell dpkg-buildflags --get LDFLAGS)
 
+GO_PARALLEL := $(lastword $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS))))
+GO_FLAGS := -mod=vendor
+ifneq (,$(filter-out 0,$(GO_PARALLEL)))
+  GO_FLAGS += -p $(GO_PARALLEL)
+endif
+
 %:
 	dh $@
 
 override_dh_auto_build:
 	mkdir -p build
-	go build -mod=vendor -trimpath -buildmode=pie -v -o build/container-explorer ./cmd
+	go build $(GO_FLAGS) -trimpath -buildmode=pie -v -o build/container-explorer ./cmd
 
-override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
-	go test -mod=vendor -count=1 ./...
+override_dh_auto_test:
+	go test $(GO_FLAGS) -v -count=1 ./...
+else
+override_dh_auto_test: ;
 endif
 
 # dwz does not reliably support Go DWARF debug sections across Ubuntu releases.
-override_dh_dwz:
+override_dh_dwz: ;
 
 override_dh_auto_clean:
 	rm -rf build $(GOCACHE) $(GOPATH) $(GOMODCACHE)
