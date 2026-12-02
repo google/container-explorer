@@ -202,16 +202,57 @@ mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
 EXTRACT_DIR=""
+DPKG_TMP_DIR=""
 TMP_CHANGELOG=""
 cleanup() {
   if [[ -n "${EXTRACT_DIR}" && -d "${EXTRACT_DIR}" ]]; then
     rm -rf "${EXTRACT_DIR}"
+  fi
+  if [[ -n "${DPKG_TMP_DIR}" && -d "${DPKG_TMP_DIR}" ]]; then
+    rm -rf "${DPKG_TMP_DIR}"
   fi
   if [[ -n "${TMP_CHANGELOG}" && -f "${TMP_CHANGELOG}" ]]; then
     rm -f "${TMP_CHANGELOG}"
   fi
 }
 trap cleanup EXIT
+
+DPKG_CONFIG_DIR=""
+DPKG_CONFIG_SOURCE=""
+resolve_dpkg_config_dir() {
+  if [[ -z "${ORIG_TAR_INPUT}" ]]; then
+    if [[ -d "${SRC_DIR}/config/dpkg" ]]; then
+      DPKG_CONFIG_DIR="${SRC_DIR}/config/dpkg"
+      DPKG_CONFIG_SOURCE="${GIT_REF}:config/dpkg"
+      return 0
+    fi
+  else
+    # Pull packaging from GIT_REF rather than inside the reused .orig.tar.xz so
+    # committed -1ppa2+ packaging fixes are applied without reading the dirty working tree.
+    if [[ "$(git cat-file -t "${GIT_REF}:config/dpkg" 2>/dev/null || true)" == "tree" ]]; then
+      DPKG_TMP_DIR="$(mktemp -d "${OUTPUT_DIR}/.dpkg-config.XXXXXX")"
+      (umask 022 && git archive --format=tar "${GIT_REF}" config/dpkg | tar -xf - -C "${DPKG_TMP_DIR}")
+      DPKG_CONFIG_DIR="${DPKG_TMP_DIR}/config/dpkg"
+      DPKG_CONFIG_SOURCE="${GIT_REF}:config/dpkg"
+      return 0
+    elif [[ -d "${SRC_DIR}/config/dpkg" ]]; then
+      echo "[!] Warning: config/dpkg/ not found in ${GIT_REF}; using config/dpkg/ from ${ORIG_TAR_INPUT}" >&2
+      DPKG_CONFIG_DIR="${SRC_DIR}/config/dpkg"
+      DPKG_CONFIG_SOURCE="${ORIG_TAR_INPUT}:config/dpkg"
+      return 0
+    fi
+  fi
+
+  if [[ -d "${REPO_ROOT}/config/dpkg" ]]; then
+    echo "[!] Warning: config/dpkg/ not found in ${GIT_REF}; falling back to working-tree ${REPO_ROOT}/config/dpkg" >&2
+    DPKG_CONFIG_DIR="${REPO_ROOT}/config/dpkg"
+    DPKG_CONFIG_SOURCE="${REPO_ROOT}/config/dpkg (working tree fallback)"
+    return 0
+  fi
+
+  echo "Error: config/dpkg/ not found in ${GIT_REF} or ${REPO_ROOT}/config/dpkg" >&2
+  exit 1
+}
 
 if [[ -n "${ORIG_TAR_INPUT}" ]]; then
   ORIG_TAR_BASE="$(basename -- "${ORIG_TAR_INPUT}")"
@@ -271,8 +312,11 @@ if [[ -n "${ORIG_TAR_INPUT}" ]]; then
   fi
   EXTRACT_DIR=""
 
-  echo "[+] Checking config/dpkg/copyright covers vendored modules"
-  check_vendor_copyright "${SRC_DIR}/vendor/modules.txt" "${REPO_ROOT}/config/dpkg/copyright"
+  resolve_dpkg_config_dir
+  if [[ -f "${SRC_DIR}/vendor/modules.txt" ]]; then
+    echo "[+] Checking ${DPKG_CONFIG_SOURCE}/copyright covers vendored modules"
+    check_vendor_copyright "${SRC_DIR}/vendor/modules.txt" "${DPKG_CONFIG_DIR}/copyright"
+  fi
 
   if [[ ! "${ORIG_TAR_INPUT}" -ef "${ORIG_TAR}" ]]; then
     rm -f "${ORIG_TAR}"
@@ -311,8 +355,11 @@ else
     cd "${SRC_DIR}" && go mod vendor
   )
 
-  echo "[+] Checking config/dpkg/copyright covers vendored modules"
-  check_vendor_copyright "${SRC_DIR}/vendor/modules.txt" "${REPO_ROOT}/config/dpkg/copyright"
+  resolve_dpkg_config_dir
+  if [[ -f "${SRC_DIR}/vendor/modules.txt" ]]; then
+    echo "[+] Checking ${DPKG_CONFIG_SOURCE}/copyright covers vendored modules"
+    check_vendor_copyright "${SRC_DIR}/vendor/modules.txt" "${DPKG_CONFIG_DIR}/copyright"
+  fi
 
   echo "[+] Creating ${ORIG_TAR} (mtime @${COMMIT_TIME})"
   LC_ALL=C tar -C "${OUTPUT_DIR}" \
@@ -322,9 +369,9 @@ else
     -cJf "${ORIG_TAR}" "${SRC_DIR_NAME}"
 fi
 
-echo "[+] Copying config/dpkg/ to ${SRC_DIR}/debian/"
+echo "[+] Copying ${DPKG_CONFIG_SOURCE} to ${SRC_DIR}/debian/"
 rm -rf "${SRC_DIR}/debian"
-cp -a "${REPO_ROOT}/config/dpkg" "${SRC_DIR}/debian"
+cp -a "${DPKG_CONFIG_DIR}" "${SRC_DIR}/debian"
 chmod 755 "${SRC_DIR}/debian/rules"
 
 # Stamp debian/changelog if version, distro, or maintainer identity is customized.
