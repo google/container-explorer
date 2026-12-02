@@ -7,6 +7,7 @@ set -euo pipefail
 
 PKG_NAME="container-explorer"
 VERSION=""
+EXPLICIT_VERSION=0
 DISTRO="resolute"
 PPA_REVISION="1ppa1"
 GIT_REF="HEAD"
@@ -21,10 +22,10 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Build a vendored Debian source package for Launchpad GIFT PPA upload.
+Build a vendored Debian source package.
 
 Options:
-  --version VER         Upstream version (default: parsed from cmd/main.go at --ref)
+  --version VER         Upstream version (default: parsed from cmd/main.go at --ref, or from --orig-tar)
   --distro SUITE        Target Ubuntu series (default: ${DISTRO})
   --ppa-revision REV    Debian/PPA revision suffix (default: ${PPA_REVISION})
   --ref GIT_REF         Git ref to archive (default: ${GIT_REF})
@@ -46,7 +47,15 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --version)      VERSION="$2"; shift 2 ;;
+    --version)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --version requires a VER argument" >&2
+        exit 2
+      fi
+      VERSION="$2"
+      EXPLICIT_VERSION=1
+      shift 2
+      ;;
     --distro)       DISTRO="$2"; shift 2 ;;
     --ppa-revision) PPA_REVISION="$2"; shift 2 ;;
     --ref)          GIT_REF="$2"; shift 2 ;;
@@ -103,7 +112,7 @@ fi
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "${REPO_ROOT}"
 
-REQUIRED_TOOLS=(git tar xz dpkg-buildpackage)
+REQUIRED_TOOLS=(git tar xz dpkg dpkg-buildpackage dpkg-parsechangelog)
 if [[ -z "${ORIG_TAR_INPUT}" || "${BUILD_BINARY}" -eq 1 ]]; then
   REQUIRED_TOOLS+=(go)
 fi
@@ -114,41 +123,48 @@ for tool in "${REQUIRED_TOOLS[@]}"; do
   fi
 done
 
-if [[ -z "${VERSION}" ]]; then
-  VERSION="$(git show "${GIT_REF}:cmd/main.go" | sed -nE 's/^[[:space:]]*VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)"
-  if [[ -z "${VERSION}" ]]; then
-    echo "Error: could not extract VERSION from ${GIT_REF}:cmd/main.go; pass --version explicitly" >&2
+extract_version() {
+  local val
+  val="$(sed -nE 's/^[[:space:]]*VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p')"
+  printf '%s\n' "${val%%$'\n'*}"
+}
+
+check_orig_tar_filename() {
+  local orig_base="$1"
+  local expected_base="${PKG_NAME}_${VERSION}.orig.tar.xz"
+  if [[ "${orig_base}" == "${PKG_NAME}_"*.orig.tar.xz && "${orig_base}" != "${expected_base}" ]]; then
+    echo "Error: --orig-tar (${orig_base}) does not match expected ${expected_base}; pass --version explicitly if targeting a different upstream version" >&2
     exit 1
   fi
-fi
+}
 
 mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
-SRC_DIR_NAME="${PKG_NAME}-${VERSION}"
-SRC_DIR="${OUTPUT_DIR}/${SRC_DIR_NAME}"
-ORIG_TAR="${OUTPUT_DIR}/${PKG_NAME}_${VERSION}.orig.tar.xz"
-DEB_VERSION="${VERSION}-${PPA_REVISION}~${DISTRO}"
-
 EXTRACT_DIR=""
+TMP_CHANGELOG=""
 cleanup() {
   if [[ -n "${EXTRACT_DIR}" && -d "${EXTRACT_DIR}" ]]; then
     rm -rf "${EXTRACT_DIR}"
+  fi
+  if [[ -n "${TMP_CHANGELOG}" && -f "${TMP_CHANGELOG}" ]]; then
+    rm -f "${TMP_CHANGELOG}"
   fi
 }
 trap cleanup EXIT
 
 if [[ -n "${ORIG_TAR_INPUT}" ]]; then
   ORIG_TAR_BASE="$(basename -- "${ORIG_TAR_INPUT}")"
-  EXPECTED_ORIG_BASE="${PKG_NAME}_${VERSION}.orig.tar.xz"
-  if [[ "${ORIG_TAR_BASE}" == "${PKG_NAME}_"*.orig.tar.xz && "${ORIG_TAR_BASE}" != "${EXPECTED_ORIG_BASE}" ]]; then
-    echo "Error: --orig-tar (${ORIG_TAR_BASE}) does not match expected ${EXPECTED_ORIG_BASE}; pass --version explicitly if targeting a different upstream version" >&2
-    exit 1
+  if [[ "${EXPLICIT_VERSION}" -eq 1 ]]; then
+    check_orig_tar_filename "${ORIG_TAR_BASE}"
   fi
 
   echo "[+] Reusing existing ${ORIG_TAR_INPUT}"
   EXTRACT_DIR="$(mktemp -d "${OUTPUT_DIR}/.orig-extract.XXXXXX")"
-  tar -xJf "${ORIG_TAR_INPUT}" -C "${EXTRACT_DIR}"
+  if ! tar -xJf "${ORIG_TAR_INPUT}" -C "${EXTRACT_DIR}"; then
+    echo "Error: failed to extract --orig-tar as an xz-compressed tar archive: ${ORIG_TAR_INPUT}" >&2
+    exit 1
+  fi
 
   mapfile -d '' -t TOP_ENTRIES < <(find "${EXTRACT_DIR}" -mindepth 1 -maxdepth 1 -print0)
   if [[ "${#TOP_ENTRIES[@]}" -eq 0 ]]; then
@@ -156,9 +172,38 @@ if [[ -n "${ORIG_TAR_INPUT}" ]]; then
     exit 1
   fi
 
-  rm -rf "${SRC_DIR}"
   if [[ "${#TOP_ENTRIES[@]}" -eq 1 && -d "${TOP_ENTRIES[0]}" && ! -L "${TOP_ENTRIES[0]}" ]]; then
-    mv -- "${TOP_ENTRIES[0]}" "${SRC_DIR}"
+    UNPACKED_ROOT="${TOP_ENTRIES[0]}"
+    SINGLE_TOP_DIR=1
+  else
+    UNPACKED_ROOT="${EXTRACT_DIR}"
+    SINGLE_TOP_DIR=0
+  fi
+
+  TAR_VERSION=""
+  if [[ -f "${UNPACKED_ROOT}/cmd/main.go" ]]; then
+    TAR_VERSION="$(extract_version < "${UNPACKED_ROOT}/cmd/main.go")"
+  fi
+
+  if [[ "${EXPLICIT_VERSION}" -eq 0 ]]; then
+    if [[ -z "${TAR_VERSION}" ]]; then
+      echo "Error: could not extract VERSION from ${ORIG_TAR_INPUT}:cmd/main.go; pass --version explicitly" >&2
+      exit 1
+    fi
+    VERSION="${TAR_VERSION}"
+    check_orig_tar_filename "${ORIG_TAR_BASE}"
+  elif [[ -n "${TAR_VERSION}" && "${TAR_VERSION}" != "${VERSION}" ]]; then
+    echo "[!] Warning: --version (${VERSION}) differs from cmd/main.go VERSION (${TAR_VERSION}) inside ${ORIG_TAR_BASE}" >&2
+  fi
+
+  SRC_DIR_NAME="${PKG_NAME}-${VERSION}"
+  SRC_DIR="${OUTPUT_DIR}/${SRC_DIR_NAME}"
+  ORIG_TAR="${OUTPUT_DIR}/${PKG_NAME}_${VERSION}.orig.tar.xz"
+  DEB_VERSION="${VERSION}-${PPA_REVISION}~${DISTRO}"
+
+  rm -rf "${SRC_DIR}"
+  if [[ "${SINGLE_TOP_DIR}" -eq 1 ]]; then
+    mv -- "${UNPACKED_ROOT}" "${SRC_DIR}"
     rmdir "${EXTRACT_DIR}"
   else
     mv -- "${EXTRACT_DIR}" "${SRC_DIR}"
@@ -171,6 +216,19 @@ if [[ -n "${ORIG_TAR_INPUT}" ]]; then
     cp -- "${ORIG_TAR_INPUT}" "${ORIG_TAR}"
   fi
 else
+  if [[ "${EXPLICIT_VERSION}" -eq 0 ]]; then
+    VERSION="$(git show "${GIT_REF}:cmd/main.go" | extract_version)"
+    if [[ -z "${VERSION}" ]]; then
+      echo "Error: could not extract VERSION from ${GIT_REF}:cmd/main.go; pass --version explicitly" >&2
+      exit 1
+    fi
+  fi
+
+  SRC_DIR_NAME="${PKG_NAME}-${VERSION}"
+  SRC_DIR="${OUTPUT_DIR}/${SRC_DIR_NAME}"
+  ORIG_TAR="${OUTPUT_DIR}/${PKG_NAME}_${VERSION}.orig.tar.xz"
+  DEB_VERSION="${VERSION}-${PPA_REVISION}~${DISTRO}"
+
   COMMIT_TIME="$(git log -1 --format=%ct "${GIT_REF}")"
   if [[ -z "${COMMIT_TIME}" ]]; then
     echo "Error: could not determine commit timestamp for ${GIT_REF}" >&2
@@ -204,23 +262,61 @@ cp -a "${REPO_ROOT}/config/dpkg" "${SRC_DIR}/debian"
 chmod 755 "${SRC_DIR}/debian/rules"
 
 # Stamp debian/changelog if version, distro, or maintainer identity is customized.
+# Rewrite the first stanza in place for sibling per-series builds (same VERSION-PPA_REVISION)
+# or maintainer overrides; prepend a new stanza only when VERSION-PPA_REVISION changes.
 CHANGELOG_FILE="${SRC_DIR}/debian/changelog"
+CURRENT_VER="$(dpkg-parsechangelog -l "${CHANGELOG_FILE}" -S Version)"
+CURRENT_DISTRO="$(dpkg-parsechangelog -l "${CHANGELOG_FILE}" -S Distribution)"
+CURRENT_URGENCY="$(dpkg-parsechangelog -l "${CHANGELOG_FILE}" -S Urgency)"
+CURRENT_MAINTAINER="$(dpkg-parsechangelog -l "${CHANGELOG_FILE}" -S Maintainer)"
+
+TARGET_BASE_VER="${VERSION}-${PPA_REVISION}"
+if [[ "${CURRENT_VER}" == *-* ]]; then
+  CURRENT_BASE_REV="${CURRENT_VER##*-}"
+  CURRENT_BASE_VER="${CURRENT_VER%-*}-${CURRENT_BASE_REV%~*}"
+else
+  CURRENT_BASE_VER="${CURRENT_VER}"
+fi
+
+HAS_MAINTAINER_OVERRIDE=0
+if [[ -n "${DEBFULLNAME:-}" || -n "${DEBEMAIL:-}" ]]; then
+  HAS_MAINTAINER_OVERRIDE=1
+fi
+
 MAINTAINER_NAME="${DEBFULLNAME:-container-explorer developers}"
 MAINTAINER_EMAIL="${DEBEMAIL:-container-explorer-dev@googlegroups.com}"
-CURRENT_HEADER="$(head -n 1 "${CHANGELOG_FILE}")"
-EXPECTED_HEADER="${PKG_NAME} (${DEB_VERSION}) ${DISTRO}; urgency=low"
-if [[ "${CURRENT_HEADER}" != "${EXPECTED_HEADER}" ]] || [[ -n "${DEBFULLNAME:-}" ]] || [[ -n "${DEBEMAIL:-}" ]]; then
+
+if [[ "${CURRENT_VER}" != "${DEB_VERSION}" || "${CURRENT_DISTRO}" != "${DISTRO}" || "${HAS_MAINTAINER_OVERRIDE}" -eq 1 ]]; then
   RFC2822_DATE="$(date -R)"
+  if [[ "${HAS_MAINTAINER_OVERRIDE}" -eq 1 ]]; then
+    TRAILER_MAINTAINER="${MAINTAINER_NAME} <${MAINTAINER_EMAIL}>"
+  else
+    TRAILER_MAINTAINER="${CURRENT_MAINTAINER:-${MAINTAINER_NAME} <${MAINTAINER_EMAIL}>}"
+  fi
+  NEW_TRAILER=" -- ${TRAILER_MAINTAINER}  ${RFC2822_DATE}"
   TMP_CHANGELOG="$(mktemp)"
-  {
-    printf '%s\n\n  * GIFT PPA package for Ubuntu %s (%s).\n\n -- %s <%s>  %s\n' \
-      "${EXPECTED_HEADER}" "${DISTRO}" "${VERSION}" "${MAINTAINER_NAME}" "${MAINTAINER_EMAIL}" "${RFC2822_DATE}"
-    if [[ "${CURRENT_HEADER}" != "${EXPECTED_HEADER}" ]]; then
-      printf '\n'
-      cat "${CHANGELOG_FILE}"
+
+  if [[ "${CURRENT_VER}" == "${TARGET_BASE_VER}" || "${CURRENT_BASE_VER}" == "${TARGET_BASE_VER}" ]]; then
+    EXPECTED_HEADER="${PKG_NAME} (${DEB_VERSION}) ${DISTRO}; urgency=${CURRENT_URGENCY:-low}"
+    NEW_HEADER="${EXPECTED_HEADER}" NEW_TRAILER="${NEW_TRAILER}" awk '
+      NR == 1 { print ENVIRON["NEW_HEADER"]; next }
+      !done && /^ -- / { print ENVIRON["NEW_TRAILER"]; done = 1; next }
+      { print }
+    ' "${CHANGELOG_FILE}" > "${TMP_CHANGELOG}"
+  else
+    if ! dpkg --compare-versions "${DEB_VERSION}" gt "${CURRENT_VER}"; then
+      echo "[!] Warning: target version ${DEB_VERSION} is not greater than existing changelog version ${CURRENT_VER}" >&2
     fi
-  } > "${TMP_CHANGELOG}"
+    EXPECTED_HEADER="${PKG_NAME} (${DEB_VERSION}) ${DISTRO}; urgency=low"
+    {
+      printf '%s\n\n  * Package for Ubuntu %s (%s).\n\n%s\n\n' \
+        "${EXPECTED_HEADER}" "${DISTRO}" "${VERSION}" "${NEW_TRAILER}"
+      cat "${CHANGELOG_FILE}"
+    } > "${TMP_CHANGELOG}"
+  fi
+
   mv "${TMP_CHANGELOG}" "${CHANGELOG_FILE}"
+  TMP_CHANGELOG=""
 fi
 
 DPKG_ARGS=(-S "-${ORIG_CHANGES_MODE}")
