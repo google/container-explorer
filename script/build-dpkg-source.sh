@@ -182,7 +182,11 @@ check_vendor_copyright() {
   )
 
   mapfile -t modules < <(
-    awk '$1 == "#" && NF >= 2 && !seen[$2]++ { print $2 }' "${modules_file}"
+    awk '
+      $1 == "#" && NF >= 2 { cur = $2; next }
+      /^#/ || /^[[:space:]]*$/ { next }
+      cur != "" && !seen[cur]++ { print cur }
+    ' "${modules_file}"
   )
 
   for mod in "${modules[@]}"; do
@@ -451,6 +455,7 @@ if [[ "${CURRENT_VER}" != "${DEB_VERSION}" || "${CURRENT_DISTRO}" != "${DISTRO}"
     } > "${TMP_CHANGELOG}"
   fi
 
+  chmod 0644 "${TMP_CHANGELOG}"
   mv "${TMP_CHANGELOG}" "${CHANGELOG_FILE}"
   TMP_CHANGELOG=""
 fi
