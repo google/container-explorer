@@ -12,6 +12,7 @@ DISTRO="resolute"
 PPA_REVISION="1ppa1"
 GIT_REF="HEAD"
 OUTPUT_DIR="../dpkg-build"
+EXPLICIT_OUTPUT_DIR=0
 ORIG_TAR_INPUT=""
 ORIG_CHANGES_MODE=""
 UNSIGNED=0
@@ -29,7 +30,7 @@ Options:
   --distro SUITE        Target Ubuntu series (default: ${DISTRO})
   --ppa-revision REV    Debian/PPA revision suffix (default: ${PPA_REVISION})
   --ref GIT_REF         Git ref to archive (default: ${GIT_REF})
-  --output-dir DIR      Output directory for .dsc/.changes/tarballs (default: ${OUTPUT_DIR})
+  --output-dir DIR      Output directory for .dsc/.changes/tarballs (default: ${OUTPUT_DIR} relative to repo root)
   --orig-tar PATH       Reuse an existing .orig.tar.xz instead of archiving/vendoring
                         (implies -sd unless --include-orig is also passed)
   --include-orig        Include .orig.tar.xz in .changes (-sa; default without --orig-tar)
@@ -45,29 +46,31 @@ Environment variables:
 EOF
 }
 
+require_arg() {
+  if [[ "$2" -lt 2 || -z "${3:-}" ]]; then
+    echo "Error: $1 requires a non-empty argument" >&2
+    exit 2
+  fi
+}
+
+validate_version() {
+  local raw="$1"
+  local ver="${raw#v}"
+  if [[ ! "${ver}" =~ ^[0-9] ]]; then
+    echo "Error: invalid upstream Debian version '${raw}' (must start with a digit)" >&2
+    exit 1
+  fi
+  VERSION="${ver}"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --version)
-      if [[ $# -lt 2 || -z "$2" ]]; then
-        echo "Error: --version requires a VER argument" >&2
-        exit 2
-      fi
-      VERSION="$2"
-      EXPLICIT_VERSION=1
-      shift 2
-      ;;
-    --distro)       DISTRO="$2"; shift 2 ;;
-    --ppa-revision) PPA_REVISION="$2"; shift 2 ;;
-    --ref)          GIT_REF="$2"; shift 2 ;;
-    --output-dir)   OUTPUT_DIR="$2"; shift 2 ;;
-    --orig-tar)
-      if [[ $# -lt 2 || -z "$2" ]]; then
-        echo "Error: --orig-tar requires a PATH argument" >&2
-        exit 2
-      fi
-      ORIG_TAR_INPUT="$2"
-      shift 2
-      ;;
+    --version)      require_arg "$1" $# "${2:-}"; VERSION="$2"; EXPLICIT_VERSION=1; shift 2 ;;
+    --distro)       require_arg "$1" $# "${2:-}"; DISTRO="$2"; shift 2 ;;
+    --ppa-revision) require_arg "$1" $# "${2:-}"; PPA_REVISION="$2"; shift 2 ;;
+    --ref)          require_arg "$1" $# "${2:-}"; GIT_REF="$2"; shift 2 ;;
+    --output-dir)   require_arg "$1" $# "${2:-}"; OUTPUT_DIR="$2"; EXPLICIT_OUTPUT_DIR=1; shift 2 ;;
+    --orig-tar)     require_arg "$1" $# "${2:-}"; ORIG_TAR_INPUT="$2"; shift 2 ;;
     --include-orig)
       if [[ "${ORIG_CHANGES_MODE}" == "sd" ]]; then
         echo "Error: --include-orig and --omit-orig are mutually exclusive" >&2
@@ -84,13 +87,17 @@ while [[ $# -gt 0 ]]; do
       ORIG_CHANGES_MODE="sd"
       shift
       ;;
-    --key)          GPG_KEY="$2"; shift 2 ;;
+    --key)          require_arg "$1" $# "${2:-}"; GPG_KEY="$2"; shift 2 ;;
     --unsigned)     UNSIGNED=1; shift ;;
     --binary)       BUILD_BINARY=1; shift ;;
     -h|--help)      usage; exit 0 ;;
     *)              echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if [[ "${EXPLICIT_VERSION}" -eq 1 ]]; then
+  validate_version "${VERSION}"
+fi
 
 if [[ -z "${ORIG_CHANGES_MODE}" ]]; then
   if [[ -n "${ORIG_TAR_INPUT}" ]]; then
@@ -100,7 +107,11 @@ if [[ -z "${ORIG_CHANGES_MODE}" ]]; then
   fi
 fi
 
-# Resolve --orig-tar relative to the caller's working directory before cd to REPO_ROOT.
+# Resolve user-supplied paths relative to the caller's working directory before cd to REPO_ROOT.
+if [[ "${EXPLICIT_OUTPUT_DIR}" -eq 1 && "${OUTPUT_DIR}" != /* ]]; then
+  CALLER_PWD="$(pwd)"
+  OUTPUT_DIR="${CALLER_PWD%/}/${OUTPUT_DIR}"
+fi
 if [[ -n "${ORIG_TAR_INPUT}" ]]; then
   if [[ ! -f "${ORIG_TAR_INPUT}" ]]; then
     echo "Error: --orig-tar file not found: ${ORIG_TAR_INPUT}" >&2
@@ -125,7 +136,7 @@ done
 
 extract_version() {
   local val
-  val="$(sed -nE 's/^[[:space:]]*VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p')"
+  val="$(sed -nE 's/^[[:space:]]*((const|var)[[:space:]]+)?VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\3/p')"
   printf '%s\n' "${val%%$'\n'*}"
 }
 
@@ -291,9 +302,9 @@ if [[ -n "${ORIG_TAR_INPUT}" ]]; then
       echo "Error: could not extract VERSION from ${ORIG_TAR_INPUT}:cmd/main.go; pass --version explicitly" >&2
       exit 1
     fi
-    VERSION="${TAR_VERSION}"
+    validate_version "${TAR_VERSION}"
     check_orig_tar_filename "${ORIG_TAR_BASE}"
-  elif [[ -n "${TAR_VERSION}" && "${TAR_VERSION}" != "${VERSION}" ]]; then
+  elif [[ -n "${TAR_VERSION}" && "${TAR_VERSION#v}" != "${VERSION}" ]]; then
     echo "[!] Warning: --version (${VERSION}) differs from cmd/main.go VERSION (${TAR_VERSION}) inside ${ORIG_TAR_BASE}" >&2
   fi
 
@@ -324,11 +335,12 @@ if [[ -n "${ORIG_TAR_INPUT}" ]]; then
   fi
 else
   if [[ "${EXPLICIT_VERSION}" -eq 0 ]]; then
-    VERSION="$(git show "${GIT_REF}:cmd/main.go" | extract_version)"
-    if [[ -z "${VERSION}" ]]; then
+    RAW_VERSION="$(git show "${GIT_REF}:cmd/main.go" | extract_version)"
+    if [[ -z "${RAW_VERSION}" ]]; then
       echo "Error: could not extract VERSION from ${GIT_REF}:cmd/main.go; pass --version explicitly" >&2
       exit 1
     fi
+    validate_version "${RAW_VERSION}"
   fi
 
   SRC_DIR_NAME="${PKG_NAME}-${VERSION}"
