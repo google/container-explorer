@@ -15,10 +15,7 @@ Architecture: linux-any
 Depends: ${shlibs:Depends},
          ${misc:Depends},
          e2fsprogs,
-         gzip,
-         mount,
-         tar,
-         util-linux
+         mount
 Description: Offline forensic explorer for container runtimes
  Container Explorer is a standalone utility for exploring and analyzing
  container runtimes (containerd, Docker, and Podman) completely offline
