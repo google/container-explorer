@@ -138,6 +138,66 @@ check_orig_tar_filename() {
   fi
 }
 
+check_vendor_copyright() {
+  local modules_file="$1"
+  local copyright_file="$2"
+  local -a patterns=() modules=() uncovered=()
+  local mod pat matched
+
+  if [[ ! -f "${modules_file}" ]]; then
+    return 0
+  fi
+
+  mapfile -t patterns < <(
+    awk '
+      /^[Ff][Ii][Ll][Ee][Ss]:/ {
+        in_files = 1
+        sub(/^[Ff][Ii][Ll][Ee][Ss]:[[:space:]]*/, "")
+        n = split($0, parts, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          if (parts[i] ~ /^vendor\//) print parts[i]
+        }
+        next
+      }
+      in_files && /^[[:space:]]+[^[:space:]]/ {
+        n = split($0, parts, /[[:space:]]+/)
+        for (i = 1; i <= n; i++) {
+          if (parts[i] ~ /^vendor\//) print parts[i]
+        }
+        next
+      }
+      { in_files = 0 }
+    ' "${copyright_file}"
+  )
+
+  mapfile -t modules < <(
+    awk '$1 == "#" && NF >= 2 && !seen[$2]++ { print $2 }' "${modules_file}"
+  )
+
+  for mod in "${modules[@]}"; do
+    matched=0
+    for pat in "${patterns[@]}"; do
+      # Intentional unquoted glob match for DEP-5 wildcards (* and ?).
+      # Trailing slash avoids single-file overrides or prefix collisions (e.g. user vs userns).
+      # shellcheck disable=SC2053
+      if [[ "vendor/${mod}/" == ${pat} ]]; then
+        matched=1
+        break
+      fi
+    done
+    if [[ "${matched}" -eq 0 ]]; then
+      uncovered+=("${mod}")
+    fi
+  done
+
+  if [[ "${#uncovered[@]}" -gt 0 ]]; then
+    echo "Error: vendored Go module(s) missing from ${copyright_file}:" >&2
+    printf '  - %s\n' "${uncovered[@]}" >&2
+    echo "Add matching vendor/<module>/* Files: stanzas (with verified licenses) to config/dpkg/copyright." >&2
+    exit 1
+  fi
+}
+
 mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
@@ -211,6 +271,9 @@ if [[ -n "${ORIG_TAR_INPUT}" ]]; then
   fi
   EXTRACT_DIR=""
 
+  echo "[+] Checking config/dpkg/copyright covers vendored modules"
+  check_vendor_copyright "${SRC_DIR}/vendor/modules.txt" "${REPO_ROOT}/config/dpkg/copyright"
+
   if [[ ! "${ORIG_TAR_INPUT}" -ef "${ORIG_TAR}" ]]; then
     rm -f "${ORIG_TAR}"
     cp -- "${ORIG_TAR_INPUT}" "${ORIG_TAR}"
@@ -247,6 +310,9 @@ else
     echo "[+] Vendoring Go module dependencies into ${SRC_DIR}/vendor"
     cd "${SRC_DIR}" && go mod vendor
   )
+
+  echo "[+] Checking config/dpkg/copyright covers vendored modules"
+  check_vendor_copyright "${SRC_DIR}/vendor/modules.txt" "${REPO_ROOT}/config/dpkg/copyright"
 
   echo "[+] Creating ${ORIG_TAR} (mtime @${COMMIT_TIME})"
   LC_ALL=C tar -C "${OUTPUT_DIR}" \
