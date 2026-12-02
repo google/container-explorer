@@ -330,7 +330,10 @@ if [[ "${CURRENT_VER}" != "${DEB_VERSION}" || "${CURRENT_DISTRO}" != "${DISTRO}"
   TMP_CHANGELOG=""
 fi
 
-DPKG_ARGS=(-S "-${ORIG_CHANGES_MODE}")
+# SRC_DIR is freshly unpacked from git archive or --orig-tar; -nc skips
+# debian/rules clean and (with -S) implies --no-check-builddeps (-d) so source
+# packages can be built on hosts without target Build-Depends or debhelper.
+DPKG_ARGS=(-S -nc "-${ORIG_CHANGES_MODE}")
 if [[ "${UNSIGNED}" -eq 1 ]]; then
   DPKG_ARGS+=(-us -uc)
 elif [[ -n "${GPG_KEY}" ]]; then
