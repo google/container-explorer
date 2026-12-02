@@ -11,6 +11,8 @@ DISTRO="resolute"
 PPA_REVISION="1ppa1"
 GIT_REF="HEAD"
 OUTPUT_DIR="../dpkg-build"
+ORIG_TAR_INPUT=""
+ORIG_CHANGES_MODE=""
 UNSIGNED=0
 BUILD_BINARY=0
 GPG_KEY=""
@@ -27,6 +29,10 @@ Options:
   --ppa-revision REV    Debian/PPA revision suffix (default: ${PPA_REVISION})
   --ref GIT_REF         Git ref to archive (default: ${GIT_REF})
   --output-dir DIR      Output directory for .dsc/.changes/tarballs (default: ${OUTPUT_DIR})
+  --orig-tar PATH       Reuse an existing .orig.tar.xz instead of archiving/vendoring
+                        (implies -sd unless --include-orig is also passed)
+  --include-orig        Include .orig.tar.xz in .changes (-sa; default without --orig-tar)
+  --omit-orig           Omit .orig.tar.xz from .changes (-sd; default with --orig-tar)
   --key KEY_ID          GPG key ID passed to dpkg-buildpackage -k
   --unsigned            Do not GPG-sign .dsc/.changes (local testing only)
   --binary              Also run an offline binary build (-b) to test .deb creation
@@ -45,6 +51,30 @@ while [[ $# -gt 0 ]]; do
     --ppa-revision) PPA_REVISION="$2"; shift 2 ;;
     --ref)          GIT_REF="$2"; shift 2 ;;
     --output-dir)   OUTPUT_DIR="$2"; shift 2 ;;
+    --orig-tar)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --orig-tar requires a PATH argument" >&2
+        exit 2
+      fi
+      ORIG_TAR_INPUT="$2"
+      shift 2
+      ;;
+    --include-orig)
+      if [[ "${ORIG_CHANGES_MODE}" == "sd" ]]; then
+        echo "Error: --include-orig and --omit-orig are mutually exclusive" >&2
+        exit 2
+      fi
+      ORIG_CHANGES_MODE="sa"
+      shift
+      ;;
+    --omit-orig)
+      if [[ "${ORIG_CHANGES_MODE}" == "sa" ]]; then
+        echo "Error: --include-orig and --omit-orig are mutually exclusive" >&2
+        exit 2
+      fi
+      ORIG_CHANGES_MODE="sd"
+      shift
+      ;;
     --key)          GPG_KEY="$2"; shift 2 ;;
     --unsigned)     UNSIGNED=1; shift ;;
     --binary)       BUILD_BINARY=1; shift ;;
@@ -53,10 +83,31 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -z "${ORIG_CHANGES_MODE}" ]]; then
+  if [[ -n "${ORIG_TAR_INPUT}" ]]; then
+    ORIG_CHANGES_MODE="sd"
+  else
+    ORIG_CHANGES_MODE="sa"
+  fi
+fi
+
+# Resolve --orig-tar relative to the caller's working directory before cd to REPO_ROOT.
+if [[ -n "${ORIG_TAR_INPUT}" ]]; then
+  if [[ ! -f "${ORIG_TAR_INPUT}" ]]; then
+    echo "Error: --orig-tar file not found: ${ORIG_TAR_INPUT}" >&2
+    exit 1
+  fi
+  ORIG_TAR_INPUT="$(cd -- "$(dirname -- "${ORIG_TAR_INPUT}")" && pwd)/$(basename -- "${ORIG_TAR_INPUT}")"
+fi
+
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "${REPO_ROOT}"
 
-for tool in git go tar xz dpkg-buildpackage; do
+REQUIRED_TOOLS=(git tar xz dpkg-buildpackage)
+if [[ -z "${ORIG_TAR_INPUT}" || "${BUILD_BINARY}" -eq 1 ]]; then
+  REQUIRED_TOOLS+=(go)
+fi
+for tool in "${REQUIRED_TOOLS[@]}"; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
     echo "Error: required tool '${tool}' not found in PATH" >&2
     exit 1
@@ -79,22 +130,76 @@ SRC_DIR="${OUTPUT_DIR}/${SRC_DIR_NAME}"
 ORIG_TAR="${OUTPUT_DIR}/${PKG_NAME}_${VERSION}.orig.tar.xz"
 DEB_VERSION="${VERSION}-${PPA_REVISION}~${DISTRO}"
 
-rm -rf "${SRC_DIR}" "${ORIG_TAR}"
-mkdir -p "${SRC_DIR}"
+EXTRACT_DIR=""
+cleanup() {
+  if [[ -n "${EXTRACT_DIR}" && -d "${EXTRACT_DIR}" ]]; then
+    rm -rf "${EXTRACT_DIR}"
+  fi
+}
+trap cleanup EXIT
 
-echo "[+] Archiving ${GIT_REF} into ${SRC_DIR}"
-git archive --format=tar "${GIT_REF}" | tar -xf - -C "${SRC_DIR}"
+if [[ -n "${ORIG_TAR_INPUT}" ]]; then
+  ORIG_TAR_BASE="$(basename -- "${ORIG_TAR_INPUT}")"
+  EXPECTED_ORIG_BASE="${PKG_NAME}_${VERSION}.orig.tar.xz"
+  if [[ "${ORIG_TAR_BASE}" == "${PKG_NAME}_"*.orig.tar.xz && "${ORIG_TAR_BASE}" != "${EXPECTED_ORIG_BASE}" ]]; then
+    echo "Error: --orig-tar (${ORIG_TAR_BASE}) does not match expected ${EXPECTED_ORIG_BASE}; pass --version explicitly if targeting a different upstream version" >&2
+    exit 1
+  fi
 
-echo "[+] Vendoring Go module dependencies into ${SRC_DIR}/vendor"
-(cd "${SRC_DIR}" && go mod vendor)
+  echo "[+] Reusing existing ${ORIG_TAR_INPUT}"
+  EXTRACT_DIR="$(mktemp -d "${OUTPUT_DIR}/.orig-extract.XXXXXX")"
+  tar -xJf "${ORIG_TAR_INPUT}" -C "${EXTRACT_DIR}"
 
-echo "[+] Creating ${ORIG_TAR}"
-tar -C "${OUTPUT_DIR}" \
-  --sort=name \
-  --owner=0 --group=0 --numeric-owner \
-  -cJf "${ORIG_TAR}" "${SRC_DIR_NAME}"
+  mapfile -d '' -t TOP_ENTRIES < <(find "${EXTRACT_DIR}" -mindepth 1 -maxdepth 1 -print0)
+  if [[ "${#TOP_ENTRIES[@]}" -eq 0 ]]; then
+    echo "Error: --orig-tar archive is empty: ${ORIG_TAR_INPUT}" >&2
+    exit 1
+  fi
+
+  rm -rf "${SRC_DIR}"
+  if [[ "${#TOP_ENTRIES[@]}" -eq 1 && -d "${TOP_ENTRIES[0]}" && ! -L "${TOP_ENTRIES[0]}" ]]; then
+    mv -- "${TOP_ENTRIES[0]}" "${SRC_DIR}"
+    rmdir "${EXTRACT_DIR}"
+  else
+    mv -- "${EXTRACT_DIR}" "${SRC_DIR}"
+    chmod 755 "${SRC_DIR}"
+  fi
+  EXTRACT_DIR=""
+
+  if [[ ! "${ORIG_TAR_INPUT}" -ef "${ORIG_TAR}" ]]; then
+    rm -f "${ORIG_TAR}"
+    cp -- "${ORIG_TAR_INPUT}" "${ORIG_TAR}"
+  fi
+else
+  COMMIT_TIME="$(git log -1 --format=%ct "${GIT_REF}")"
+  if [[ -z "${COMMIT_TIME}" ]]; then
+    echo "Error: could not determine commit timestamp for ${GIT_REF}" >&2
+    exit 1
+  fi
+
+  rm -rf "${SRC_DIR}" "${ORIG_TAR}"
+
+  (
+    umask 022
+    mkdir -p "${SRC_DIR}"
+
+    echo "[+] Archiving ${GIT_REF} into ${SRC_DIR}"
+    git archive --format=tar "${GIT_REF}" | tar -xf - -C "${SRC_DIR}"
+
+    echo "[+] Vendoring Go module dependencies into ${SRC_DIR}/vendor"
+    cd "${SRC_DIR}" && go mod vendor
+  )
+
+  echo "[+] Creating ${ORIG_TAR} (mtime @${COMMIT_TIME})"
+  LC_ALL=C tar -C "${OUTPUT_DIR}" \
+    --sort=name \
+    --mtime="@${COMMIT_TIME}" \
+    --owner=0 --group=0 --numeric-owner \
+    -cJf "${ORIG_TAR}" "${SRC_DIR_NAME}"
+fi
 
 echo "[+] Copying config/dpkg/ to ${SRC_DIR}/debian/"
+rm -rf "${SRC_DIR}/debian"
 cp -a "${REPO_ROOT}/config/dpkg" "${SRC_DIR}/debian"
 chmod 755 "${SRC_DIR}/debian/rules"
 
@@ -118,14 +223,14 @@ if [[ "${CURRENT_HEADER}" != "${EXPECTED_HEADER}" ]] || [[ -n "${DEBFULLNAME:-}"
   mv "${TMP_CHANGELOG}" "${CHANGELOG_FILE}"
 fi
 
-DPKG_ARGS=(-S -sa)
+DPKG_ARGS=(-S "-${ORIG_CHANGES_MODE}")
 if [[ "${UNSIGNED}" -eq 1 ]]; then
   DPKG_ARGS+=(-us -uc)
 elif [[ -n "${GPG_KEY}" ]]; then
   DPKG_ARGS+=("-k${GPG_KEY}")
 fi
 
-echo "[+] Building Debian source package (${DEB_VERSION})"
+echo "[+] Building Debian source package (${DEB_VERSION}, -${ORIG_CHANGES_MODE})"
 (cd "${SRC_DIR}" && dpkg-buildpackage "${DPKG_ARGS[@]}")
 
 CHANGES_FILE="${OUTPUT_DIR}/${PKG_NAME}_${DEB_VERSION}_source.changes"
@@ -135,6 +240,9 @@ ls -lh "${OUTPUT_DIR}/${PKG_NAME}_${VERSION}.orig.tar.xz" \
        "${OUTPUT_DIR}/${PKG_NAME}_${DEB_VERSION}.dsc" \
        "${OUTPUT_DIR}/${PKG_NAME}_${DEB_VERSION}.debian.tar."* \
        "${CHANGES_FILE}"
+if [[ "${ORIG_CHANGES_MODE}" == "sd" ]]; then
+  echo "[+] Built with -sd: $(basename "${ORIG_TAR}") omitted from $(basename "${CHANGES_FILE}")."
+fi
 
 if [[ "${BUILD_BINARY}" -eq 1 ]]; then
   echo ""
