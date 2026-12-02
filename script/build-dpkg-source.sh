@@ -267,7 +267,6 @@ chmod 755 "${SRC_DIR}/debian/rules"
 CHANGELOG_FILE="${SRC_DIR}/debian/changelog"
 CURRENT_VER="$(dpkg-parsechangelog -l "${CHANGELOG_FILE}" -S Version)"
 CURRENT_DISTRO="$(dpkg-parsechangelog -l "${CHANGELOG_FILE}" -S Distribution)"
-CURRENT_URGENCY="$(dpkg-parsechangelog -l "${CHANGELOG_FILE}" -S Urgency)"
 CURRENT_MAINTAINER="$(dpkg-parsechangelog -l "${CHANGELOG_FILE}" -S Maintainer)"
 
 TARGET_BASE_VER="${VERSION}-${PPA_REVISION}"
@@ -283,23 +282,35 @@ if [[ -n "${DEBFULLNAME:-}" || -n "${DEBEMAIL:-}" ]]; then
   HAS_MAINTAINER_OVERRIDE=1
 fi
 
-MAINTAINER_NAME="${DEBFULLNAME:-container-explorer developers}"
-MAINTAINER_EMAIL="${DEBEMAIL:-container-explorer-dev@googlegroups.com}"
+DEFAULT_NAME="container-explorer developers"
+DEFAULT_EMAIL="container-explorer-dev@googlegroups.com"
+MAINT_RE='^(.*[^[:space:]])[[:space:]]+<([^>]+)>$'
+if [[ "${CURRENT_MAINTAINER}" =~ ${MAINT_RE} ]]; then
+  DEFAULT_NAME="${BASH_REMATCH[1]}"
+  DEFAULT_EMAIL="${BASH_REMATCH[2]}"
+fi
+MAINTAINER_NAME="${DEBFULLNAME:-${DEFAULT_NAME}}"
+MAINTAINER_EMAIL="${DEBEMAIL:-${DEFAULT_EMAIL}}"
 
 if [[ "${CURRENT_VER}" != "${DEB_VERSION}" || "${CURRENT_DISTRO}" != "${DISTRO}" || "${HAS_MAINTAINER_OVERRIDE}" -eq 1 ]]; then
   RFC2822_DATE="$(date -R)"
-  if [[ "${HAS_MAINTAINER_OVERRIDE}" -eq 1 ]]; then
-    TRAILER_MAINTAINER="${MAINTAINER_NAME} <${MAINTAINER_EMAIL}>"
-  else
-    TRAILER_MAINTAINER="${CURRENT_MAINTAINER:-${MAINTAINER_NAME} <${MAINTAINER_EMAIL}>}"
-  fi
-  NEW_TRAILER=" -- ${TRAILER_MAINTAINER}  ${RFC2822_DATE}"
+  NEW_TRAILER=" -- ${MAINTAINER_NAME} <${MAINTAINER_EMAIL}>  ${RFC2822_DATE}"
   TMP_CHANGELOG="$(mktemp)"
 
   if [[ "${CURRENT_VER}" == "${TARGET_BASE_VER}" || "${CURRENT_BASE_VER}" == "${TARGET_BASE_VER}" ]]; then
-    EXPECTED_HEADER="${PKG_NAME} (${DEB_VERSION}) ${DISTRO}; urgency=${CURRENT_URGENCY:-low}"
-    NEW_HEADER="${EXPECTED_HEADER}" NEW_TRAILER="${NEW_TRAILER}" awk '
-      NR == 1 { print ENVIRON["NEW_HEADER"]; next }
+    REWRITE_HEADER=0
+    if [[ "${CURRENT_VER}" != "${DEB_VERSION}" || "${CURRENT_DISTRO}" != "${DISTRO}" ]]; then
+      REWRITE_HEADER=1
+    fi
+    REWRITE_HEADER="${REWRITE_HEADER}" \
+    NEW_HEADER_PREFIX="${PKG_NAME} (${DEB_VERSION}) ${DISTRO}" \
+    NEW_TRAILER="${NEW_TRAILER}" \
+    awk '
+      NR == 1 && ENVIRON["REWRITE_HEADER"] == "1" {
+        idx = index($0, ";")
+        print ENVIRON["NEW_HEADER_PREFIX"] (idx ? substr($0, idx) : "; urgency=low")
+        next
+      }
       !done && /^ -- / { print ENVIRON["NEW_TRAILER"]; done = 1; next }
       { print }
     ' "${CHANGELOG_FILE}" > "${TMP_CHANGELOG}"
